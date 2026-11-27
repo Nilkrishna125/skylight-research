@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from typing import List, Dict, Any, Optional
+import hashlib
 import pandas as pd
 import json
 import os
@@ -16,6 +17,11 @@ import dataclasses
 
 from sparse_attention_hub.adapters.base import Request, RequestResponse, ModelAdapter
 from .utils import save_dataframe_to_csv, make_serializable
+from .utils.provenance import code_provenance, stable_hash
+
+# Per-context-group predictions, appended as each group finishes (resume support).
+CHECKPOINT_FILE = "predictions_checkpoint.jsonl"
+CHECKPOINT_SCHEMA = 1
 
 
 class Benchmark(ABC):
@@ -140,23 +146,89 @@ class Benchmark(ABC):
                 UserWarning
             )
 
+    @staticmethod
+    def _group_key(context: str, questions: List[str], answer_prefix: Any) -> str:
+        """Identity of one context group's prompt, for checkpoint matching."""
+        text = json.dumps([context, questions, answer_prefix], default=str)
+        return hashlib.sha256(text.encode()).hexdigest()
+
+    @staticmethod
+    def _load_checkpoint(path: Path, identity: str) -> Dict[str, List[Any]]:
+        """Read completed groups; refuse a checkpoint from another run identity.
+
+        A crash can leave the final line incomplete; it is ignored and redone.
+        """
+        lines = path.read_text().splitlines()
+        if not lines:
+            return {}
+        header = json.loads(lines[0])
+        if header.get("schema") != CHECKPOINT_SCHEMA or header.get("identity_sha256") != identity:
+            raise RuntimeError(
+                f"{path} was written by a different configuration or code version. "
+                "Use a new result directory, or delete the checkpoint to start over."
+            )
+        completed: Dict[str, List[Any]] = {}
+        for number, line in enumerate(lines[1:], start=2):
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                if number == len(lines):
+                    break  # Interrupted while writing the last group.
+                raise RuntimeError(f"Corrupt checkpoint line {number} in {path}")
+            completed[entry["key"]] = entry["responses"]
+        return completed
+
+    @staticmethod
+    def _append_checkpoint(path: Path, record: Dict[str, Any]) -> None:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
     def _process_all_requests(
-        self, 
-        adapter: ModelAdapter, 
+        self,
+        adapter: ModelAdapter,
         dataset_df: pd.DataFrame,
         generation_kwargs: Dict[str, Any],
-        request_kwargs: Dict[str, Any]
+        request_kwargs: Dict[str, Any],
+        checkpoint_path: Optional[Path] = None,
+        checkpoint_identity: Optional[str] = None,
     ) -> pd.DataFrame:
         """Process all samples through the model adapter using context grouping for efficiency.
 
         Args:
             adapter: Model adapter implementing ModelHubAdapterInterface.
             dataset_df: DataFrame containing the benchmark dataset.
+            generation_kwargs: Generation settings; not modified.
+            request_kwargs: Request settings such as max_requests.
+            checkpoint_path: Optional JSONL file. Each finished context group's
+                responses are appended (and fsynced) immediately; groups already
+                in the file are not regenerated when a run is restarted.
+            checkpoint_identity: Hash of the run's configuration and code. A
+                checkpoint written under another identity is refused.
 
         Returns:
             DataFrame with added 'predicted_answer' column.
         """
+        completed: Dict[str, List[Any]] = {}
+        if checkpoint_path is not None:
+            checkpoint_path = Path(checkpoint_path)
+            if checkpoint_identity is None:
+                raise ValueError("checkpoint_identity is required with checkpoint_path")
+            if checkpoint_path.exists():
+                completed = self._load_checkpoint(checkpoint_path, checkpoint_identity)
+                if completed:
+                    print(f"Resuming: {len(completed)} context groups already in {checkpoint_path}")
+            if not checkpoint_path.exists() or not checkpoint_path.read_text():
+                self._append_checkpoint(
+                    checkpoint_path,
+                    {"schema": CHECKPOINT_SCHEMA, "identity_sha256": checkpoint_identity},
+                )
+
         max_requests = request_kwargs.get("max_requests", sys.maxsize)
+        # Read once: each group gets its own copy, so one group's cap never
+        # shrinks the cap of the groups after it.
+        requested_max_new_tokens = generation_kwargs.get("max_new_tokens", sys.maxsize)
 
         # Initialize predicted_answer column
         dataset_df = dataset_df.copy()
@@ -185,23 +257,34 @@ class Benchmark(ABC):
             })
             # Create request using current adapter interface (simplified)
             answer_prefix = df_group["answer_prefix"].iloc[0]
+            key = self._group_key(context, questions, answer_prefix)
+            if key in completed:
+                dataset_df.loc[df_group.index, "predicted_answer"] = completed[key]
+                continue
             request: Request = Request(context=context, questions=questions, answer_prefix=answer_prefix)
-            
+
             # using the first record for getting max new tokens
             max_new_tokens = df_group["max_new_tokens"].iloc[0]
-            param_max_new_tokens = generation_kwargs.get("max_new_tokens", sys.maxsize)
-            generation_kwargs["max_new_tokens"] = min(param_max_new_tokens, max_new_tokens)
-            
+            group_generation_kwargs = dict(generation_kwargs)
+            group_generation_kwargs["max_new_tokens"] = min(
+                requested_max_new_tokens, max_new_tokens
+            )
+
             # Process through adapter
-            response: RequestResponse = adapter.process_request(request, generation_kwargs, request_kwargs)
-            
+            response: RequestResponse = adapter.process_request(
+                request, group_generation_kwargs, request_kwargs
+            )
+
             # Assign responses back to DataFrame
             if isinstance(response.responses, list):
-                dataset_df.loc[df_group.index, "predicted_answer"] = response.responses
+                responses = list(response.responses)
             else:
                 # Single response case
-                dataset_df.loc[df_group.index, "predicted_answer"] = [response.responses] * len(df_group)
-            
+                responses = [response.responses] * len(df_group)
+            dataset_df.loc[df_group.index, "predicted_answer"] = responses
+            if checkpoint_path is not None:
+                self._append_checkpoint(checkpoint_path, {"key": key, "responses": responses})
+
             # Memory cleanup for large contexts
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -243,9 +326,35 @@ class Benchmark(ABC):
         # Validate dataset size
         self._validate_dataset_size(dataset_df)
         
+        # Everything that determines the predictions. A restart resumes from the
+        # per-group checkpoint only if this identity is unchanged.
+        model_name = getattr(adapter, "model_name", None)
+        sparse_attention_config = getattr(adapter, "sparse_attention_config", None)
+        provenance = code_provenance()
+        run_identity = {
+            "benchmark_name": self.benchmark_name,
+            "subsets_to_run": self.subsets_to_run,
+            "huggingface_dataset_id": self.huggingface_dataset_id,
+            "model_name": model_name if isinstance(model_name, str) else None,
+            "model_kwargs": getattr(adapter, "model_kwargs", {}),
+            "tokenizer_kwargs": getattr(adapter, "tokenizer_kwargs", {}),
+            "sparse_attention_config": sparse_attention_config,
+            "generation_kwargs": generation_kwargs,
+            "request_kwargs": request_kwargs,
+            "code": provenance,
+        }
+        run_identity_sha256 = stable_hash(run_identity)
+
         # Process all requests through the adapter
         print("Processing requests through adapter...")
-        results_df: pd.DataFrame = self._process_all_requests(adapter, dataset_df, generation_kwargs, request_kwargs)
+        results_df: pd.DataFrame = self._process_all_requests(
+            adapter,
+            dataset_df,
+            generation_kwargs,
+            request_kwargs,
+            checkpoint_path=result_path / CHECKPOINT_FILE,
+            checkpoint_identity=run_identity_sha256,
+        )
         
         # Compute evaluation metrics
         print("Computing evaluation metrics...")
@@ -273,7 +382,12 @@ class Benchmark(ABC):
             "request_kwargs": make_serializable(request_kwargs),
             "benchmark_name": self.benchmark_name,
             "subsets_to_run": self.subsets_to_run,
-            "huggingface_dataset_id": self.huggingface_dataset_id
+            "huggingface_dataset_id": self.huggingface_dataset_id,
+            # Provenance: executor resume refuses to reuse results whose config
+            # hash or code version differ from the current run.
+            "code_provenance": provenance,
+            "sparse_attention_config_sha256": stable_hash(sparse_attention_config),
+            "run_identity_sha256": run_identity_sha256,
         }
         with open(config_path, "w") as f:
             json.dump(config_data, f, indent=2)

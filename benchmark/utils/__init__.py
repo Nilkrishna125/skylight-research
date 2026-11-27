@@ -30,6 +30,8 @@ from .data import (
     make_serializable
 )
 
+from .provenance import code_provenance, stable_hash
+
 # Re-export all utilities for backward compatibility
 __all__ = [
     # Path utilities
@@ -50,5 +52,9 @@ __all__ = [
     # Data utilities
     "escape_dataframe_for_csv",
     "save_dataframe_to_csv",
-    "make_serializable"
-] 
+    "make_serializable",
+
+    # Provenance utilities
+    "code_provenance",
+    "stable_hash",
+]

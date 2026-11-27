@@ -223,3 +223,16 @@ class TestProcessRequestSpecialTokens:
             "question encode must never add special tokens mid-sequence; got "
             f"{calls[1]!r}"
         )
+
+    @patch("sparse_attention_hub.adapters.huggingface.ModelServerHF")
+    def test_context_prefill_keeps_only_the_last_logit_row(
+        self, mock_model_server_hf: Mock
+    ) -> None:
+        """Context logits are never read; computing all of them can exhaust memory."""
+        adapter: ModelAdapterHF = build_adapter(
+            mock_model_server_hf, chat_template="{{ messages }}"
+        )
+        run_request(adapter)
+        prefill_kwargs: Dict[str, Any] = adapter.model.call_args_list[0][1]
+        assert prefill_kwargs["logits_to_keep"] == 1
+        assert prefill_kwargs["past_key_values"] is None

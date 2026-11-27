@@ -19,6 +19,10 @@ from .model_servers.huggingface import ModelServerHF
 from .utils.config import ModelServerConfig
 
 INT_MAX = 2**31 - 1
+# Context prefill only needs the KV cache; its logits are never read. Without this,
+# HF computes vocabulary scores for every context position (Qwen3 at 128K tokens:
+# ~128K x 151,936 x 2 bytes, about 39 GB). Keeping the final row changes no output.
+CONTEXT_LOGITS_TO_KEEP = 1
 
 
 class ModelAdapterHF(ModelAdapter):
@@ -214,6 +218,7 @@ class ModelAdapterHF(ModelAdapter):
                                         past_key_values=None,
                                         use_cache=True,
                                         sparse_meta_data=sparse_meta_data,
+                                        logits_to_keep=CONTEXT_LOGITS_TO_KEEP,
                                     )
                             finally:
                                 sparse_meta_data.pop(
@@ -226,6 +231,7 @@ class ModelAdapterHF(ModelAdapter):
                                 past_key_values=None,
                                 use_cache=True,
                                 sparse_meta_data=sparse_meta_data,
+                                logits_to_keep=CONTEXT_LOGITS_TO_KEEP,
                             )
 
                         with self.enable_sparse_mode():
@@ -245,6 +251,7 @@ class ModelAdapterHF(ModelAdapter):
                         context_tokens,
                         past_key_values=None,
                         use_cache=True,
+                        logits_to_keep=CONTEXT_LOGITS_TO_KEEP,
                     )
 
                     response_text = self._generate_response(
@@ -576,11 +583,13 @@ class ModelAdapterHF(ModelAdapter):
 
                 past_key_values = last_outputs.past_key_values
         else:
-            # Dense models: process all question tokens at once
+            # Dense models: process all question tokens at once. Only the last
+            # position's logits choose the first answer token.
             model_kwargs = {
                 "input_ids": question_tokens,
                 "past_key_values": past_key_values,
                 "use_cache": True,
+                "logits_to_keep": 1,
             }
             if self._sparse_attention_available:
                 model_kwargs["sparse_meta_data"] = sparse_meta_data

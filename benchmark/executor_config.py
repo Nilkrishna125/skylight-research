@@ -29,6 +29,7 @@ from .utils import (
     validate_gpu_for_model,
     cleanup_gpu_memory
 )
+from .utils.provenance import code_provenance, stable_hash
 
 
 @dataclass
@@ -434,6 +435,42 @@ def generate_benchmark_stubs(
     return stubs
 
 
+def _require_matching_provenance(
+    stub: BenchmarkStub, result_path: Path, current_code: Dict[str, Any]
+) -> None:
+    """Refuse to treat results from another config or code version as completed.
+
+    Results written before provenance was recorded (no fields) are accepted as
+    before. A mismatch raises instead of silently reusing or overwriting them.
+    """
+    config_path = result_path / "config.json"
+    if not config_path.is_file():
+        return
+    try:
+        recorded = json.loads(config_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return
+    recorded_config = recorded.get("sparse_attention_config_sha256")
+    if recorded_config is not None and recorded_config != stable_hash(
+        stub.sparse_attention_config
+    ):
+        raise ValueError(
+            f"{result_path} holds results for a different configuration under the "
+            f"name '{stub.sparse_config_name}'. Use a new config name or a new "
+            "base_result_dir."
+        )
+    recorded_code = recorded.get("code_provenance") or {}
+    for field_name in ("git_commit", "git_diff_sha256"):
+        if field_name in recorded_code and recorded_code[field_name] != current_code.get(
+            field_name
+        ):
+            raise ValueError(
+                f"{result_path} was produced by different code ({field_name}: "
+                f"{recorded_code[field_name]} vs {current_code.get(field_name)}). "
+                "Use a new base_result_dir for results from this code version."
+            )
+
+
 def filter_existing_results(
     stubs: List[BenchmarkStub],
     check_result_files: bool = True,
@@ -465,7 +502,8 @@ def filter_existing_results(
     
     pending_stubs: List[BenchmarkStub] = []
     completed_stubs: List[BenchmarkStub] = []
-    
+    current_code = code_provenance()
+
     for stub in stubs:
         result_path = Path(stub.result_dir)
         print(f"Checking result directory: {result_path}", flush=True)
@@ -491,6 +529,7 @@ def filter_existing_results(
                 break
                 
         if all_files_exist:
+            _require_matching_provenance(stub, result_path, current_code)
             completed_stubs.append(stub)
             if verbose:
                 logging.info(f"Skipping completed experiment (has {required_files}): {stub.result_dir}")
@@ -502,7 +541,7 @@ def filter_existing_results(
     if verbose:
         total = len(stubs)
         completed_count = len(completed_stubs)
-        pending_count = len(completed_stubs)
+        pending_count = len(pending_stubs)
         logging.info(f"Resumability check: {completed_count}/{total} completed, {pending_count}/{total} pending")
     
     return pending_stubs, completed_stubs 

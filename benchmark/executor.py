@@ -1142,6 +1142,14 @@ class BenchmarkExecutor:
                     f"Sparse config name must be non-empty string: {config_name}"
                 )
 
+        # Result directories are named by config name; duplicates would share one.
+        names = [name for name, _ in sparse_attention_configs]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(
+                f"Duplicate sparse config names would share result directories: {duplicates}"
+            )
+
         # Validate benchmark configs
         for benchmark_config in benchmark_configs:
             if not isinstance(benchmark_config, BenchmarkConfig):
